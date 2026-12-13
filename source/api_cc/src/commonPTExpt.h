@@ -485,28 +485,20 @@ class GraphReplay {
   template <class Evaluate>
   bool capture(const int device, Evaluate& evaluate) {
     const std::lock_guard<std::mutex> device_wide(device_wide_mutex());
-    // The cached blocks of the eager evaluations are released before the
-    // graph allocates its private pool, so the pool takes their place in
-    // device memory instead of adding to it.
+    // Release cached eager blocks only when device headroom is tight; on a
+    // device with ample free memory, skipping emptyCache() avoids a multi-ms
+    // allocator flush when re-capturing after a neighbor rebuild.
     c10::cuda::device_synchronize();
-    c10::cuda::CUDACachingAllocator::emptyCache();
 #ifdef DEEPMD_TORCH_HAS_CUDA
-    // The private pool of a capture holds a second copy of the working set.
-    // When the model already occupies most of the card the pool cannot be
-    // satisfied: the capture fails, the memory of its partial evaluation
-    // stays reserved with the abandoned graph, and the eager fallback that
-    // follows then runs out of memory as well -- a large message-passing
-    // frame fits on the card, evaluates once, and dies on its second call.
-    // Skip the capture and stay eager while the headroom is below the live
-    // footprint plus a margin.
     {
-      // The working set is not visible in cudaMemGetInfo at this point: the
-      // buffers of the preceding eager call were just released, so the device
-      // looks nearly empty even when the evaluation reserves 20 GiB.  The
-      // footprint measured by that eager call is what sizes the private pool
-      // a capture has to satisfy, and the pool cannot grow during a capture.
       std::size_t free_bytes = 0, total_bytes = 0;
       cudaMemGetInfo(&free_bytes, &total_bytes);
+      const std::size_t comfortable_headroom =
+          std::max<std::size_t>(eager_footprint_ * 2, 256ULL << 20);
+      if (free_bytes < comfortable_headroom) {
+        c10::cuda::CUDACachingAllocator::emptyCache();
+        cudaMemGetInfo(&free_bytes, &total_bytes);
+      }
       if (eager_footprint_ > kMaxCapturedFootprint ||
           free_bytes < static_cast<std::size_t>(eager_footprint_ * 1.2)) {
         if (std::getenv("DP_REPLAY_DEBUG") != nullptr) {

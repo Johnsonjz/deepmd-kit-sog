@@ -17,6 +17,9 @@
 #include <sstream>
 #include <type_traits>
 #include <unordered_map>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 #include "SimulationRegion.h"
 #include "common.h"
@@ -39,6 +42,62 @@ using namespace deepmd;
 namespace {
 // ``extend_graph_aparam`` and ``check_graph_aparam_flat`` live in commonPT.h
 // (deepmd namespace), which NativeSpinPTExpt.cc shares for its graph route.
+
+// Optional host-side (nloc, nall) hint into libdeepmd_op_pt.so so 1-block
+// DPA4C operators can prune ghost-row compute without a D2H sync of n_local.
+// Resolved dynamically so libdeepmd_backend_ptexpt has no link dependency on
+// the CUDA operator library.
+struct LocalNodeHintGuard {
+  using Setter = void (*)(std::int64_t, std::int64_t);
+  static Setter resolve() {
+    static Setter fn = nullptr;
+    if (fn != nullptr) {
+      return fn;
+    }
+#if !defined(_WIN32)
+    auto lookup = [](void* handle) -> Setter {
+      return handle != nullptr
+                 ? reinterpret_cast<Setter>(
+                       dlsym(handle, "dp_dpa4c_set_local_hint"))
+                 : nullptr;
+    };
+    fn = lookup(RTLD_DEFAULT);
+    if (fn == nullptr) {
+      // libdeepmd_op_pt.so is loaded with RTLD_LOCAL, so RTLD_DEFAULT cannot
+      // see its symbols; RTLD_NOLOAD retrieves its existing handle without
+      // reloading.
+      if (void* h = dlopen("libdeepmd_op_pt.so", RTLD_NOLOAD | RTLD_LAZY)) {
+        fn = lookup(h);
+        dlclose(h);
+      }
+    }
+    if (fn == nullptr) {
+      if (const char* dir = std::getenv("DP_BACKEND_PLUGIN_PATH")) {
+        const std::string full = std::string(dir) + "/libdeepmd_op_pt.so";
+        if (void* h = dlopen(full.c_str(), RTLD_NOLOAD | RTLD_LAZY)) {
+          fn = lookup(h);
+          dlclose(h);
+        }
+      }
+    }
+#endif
+    return fn;
+  }
+  Setter setter = nullptr;
+  LocalNodeHintGuard(std::int64_t nloc, std::int64_t nall)
+      : setter(resolve()) {
+    if (setter != nullptr) {
+      setter(nloc, nall);
+    }
+  }
+  ~LocalNodeHintGuard() {
+    if (setter != nullptr) {
+      setter(-1, -1);
+    }
+  }
+  LocalNodeHintGuard(const LocalNodeHintGuard&) = delete;
+  LocalNodeHintGuard& operator=(const LocalNodeHintGuard&) = delete;
+};
 
 // Wait for the evaluation that the calling thread enqueued on its current
 // stream of ``device``, on which the device-resident entry points without a
@@ -3032,14 +3091,18 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
                                                 {nall_nodes, 3}, opt_f64)
                              : torch::Tensor();
       std::map<std::string, torch::Tensor> output;
-      extract_outputs(
-          output, run_model_canonical_graph(
-                      atype, n_node, n_local, source, edge_vec,
-                      destination_row_ptr, source_row_ptr, source_order,
-                      canonical_charge_spin_, coord, world, cell,
-                      halo != nullptr ? ptexpt::halo_tensors(*halo, device,
-                                                             nloc, nall_nodes)
-                                      : ptexpt::empty_halo(device)));
+      {
+        const LocalNodeHintGuard local_hint(nloc, nall_nodes);
+        extract_outputs(
+            output, run_model_canonical_graph(
+                        atype, n_node, n_local, source, edge_vec,
+                        destination_row_ptr, source_row_ptr, source_order,
+                        canonical_charge_spin_, coord, world, cell,
+                        halo != nullptr
+                            ? ptexpt::halo_tensors(*halo, device, nloc,
+                                                   nall_nodes)
+                            : ptexpt::empty_halo(device)));
+      }
       auto atom_energy = output["atom_energy"]
                              .reshape({nall_nodes})
                              .slice(0, 0, nloc)
@@ -3076,8 +3139,17 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
     // where it may communicate between its kernels. A replay reads the cell
     // of its call, while the mesh size of the cell fixes the buffers and the
     // launches of the evaluation, so the size joins the key.
-    bool replay = nloc == nall_nodes && halo == nullptr &&
-                  !(long_range && world != nullptr);
+    // A single-rank graph keeps its extents from step to step; a multi-rank
+    // short-range graph changes (nloc, nall_nodes) on every neighbor rebuild,
+    // so frequent recapturing can outweigh replay savings in dynamic MD. Keep
+    // multi-rank replay opt-in via DP_CANONICAL_MULTI_RANK_REPLAY=1 for
+    // workloads with rare neighbor rebuilds.
+    static const bool multi_rank_replay = []() {
+      const char* env = std::getenv("DP_CANONICAL_MULTI_RANK_REPLAY");
+      return env != nullptr && std::atoi(env) != 0;
+    }();
+    bool replay = (nloc == nall_nodes || multi_rank_replay) &&
+                  halo == nullptr && !(long_range && world != nullptr);
     std::array<std::int64_t, 3> mesh = {};
     if (long_range) {
       if (!long_range_box.empty()) {
