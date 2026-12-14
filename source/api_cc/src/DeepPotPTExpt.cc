@@ -3055,6 +3055,52 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         long_range ? long_range_cell_->hold(long_range_box, gpu_id)
                    : torch::Tensor();
 
+    // Multi-rank short-range evaluations at small/medium per-rank node counts
+    // (<= 65536) keep a stable CUDA graph across neighbor-list rebuilds by
+    // bucketing the owned-node launch extent with tight slack and uploading the
+    // exact runtime n_local asynchronously into a fixed device scalar before
+    // each replay. Above 65536 owned nodes, GPU compute dominates host launch
+    // latency so eager execution avoids any padding compute overhead.
+    // Override with DP_CANONICAL_MULTI_RANK_REPLAY=0 (disable) or =2 (always).
+    static const int multi_rank_replay_mode = []() {
+      const char* env = std::getenv("DP_CANONICAL_MULTI_RANK_REPLAY");
+      return env == nullptr ? 1 : std::atoi(env);
+    }();
+    constexpr std::int64_t kMultiRankReplayMaxLocal = 65536;
+    const bool use_padded_replay =
+        ((multi_rank_replay_mode == 1 && nloc <= kMultiRankReplayMaxLocal) ||
+         multi_rank_replay_mode >= 2) &&
+        nloc < nall_nodes && halo == nullptr && !long_range;
+    bool replay = (nloc == nall_nodes || use_padded_replay) &&
+                  halo == nullptr && !(long_range && world != nullptr);
+    std::int64_t eval_owned = nloc;
+    if (use_padded_replay) {
+      if (nloc > replay_owned_cap_ || replay_owned_cap_ > nall_nodes) {
+        const std::int64_t slack =
+            std::min<std::int64_t>(nloc / 64 + 128, 1024);
+        const std::int64_t bucket = ((nloc + slack + 255) / 256) * 256;
+        replay_owned_cap_ = std::min<std::int64_t>(nall_nodes, bucket);
+      }
+      eval_owned = replay_owned_cap_;
+      if (!replay_n_local_dev_.defined() ||
+          replay_n_local_dev_.device() != device) {
+        replay_n_local_dev_ = torch::empty({1}, opt_i64);
+        replay_n_local_host_ = torch::empty(
+            {1}, torch::TensorOptions().dtype(torch::kInt64).pinned_memory(
+                     true));
+      }
+      if (!replay_atom_energy_.defined() ||
+          replay_atom_energy_.device() != device ||
+          replay_atom_energy_.numel() < eval_owned) {
+        replay_atom_energy_ =
+            torch::empty({eval_owned},
+                         torch::TensorOptions().dtype(torch::kFloat64).device(
+                             device));
+      }
+      *replay_n_local_host_.data_ptr<std::int64_t>() = nloc;
+      replay_n_local_dev_.copy_(replay_n_local_host_, /*non_blocking=*/true);
+    }
+
     // The tensors over the caller's buffers are built inside the evaluation,
     // which a replay skips: wrapping a device buffer queries the driver for
     // the device that holds it.
@@ -3083,16 +3129,18 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
                                  {edge_storage}, opt_i64)
               : source_order_placeholder_;
       // The node counts are allocated inside the evaluation, so that a
-      // captured graph owns them.
+      // captured graph owns them; for padded multi-rank replay, n_local lives
+      // at a fixed device address refreshed asynchronously before replay.
       auto n_node = torch::full({1}, nall_nodes, opt_i64);
-      auto n_local = torch::full({1}, nloc, opt_i64);
+      auto n_local = use_padded_replay ? replay_n_local_dev_
+                                       : torch::full({1}, nloc, opt_i64);
       const auto coord = d_coord != nullptr
                              ? torch::from_blob(const_cast<double*>(d_coord),
                                                 {nall_nodes, 3}, opt_f64)
                              : torch::Tensor();
       std::map<std::string, torch::Tensor> output;
       {
-        const LocalNodeHintGuard local_hint(nloc, nall_nodes);
+        const LocalNodeHintGuard local_hint(eval_owned, nall_nodes);
         extract_outputs(
             output, run_model_canonical_graph(
                         atype, n_node, n_local, source, edge_vec,
@@ -3105,7 +3153,7 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
       }
       auto atom_energy = output["atom_energy"]
                              .reshape({nall_nodes})
-                             .slice(0, 0, nloc)
+                             .slice(0, 0, eval_owned)
                              .contiguous();
       auto force = output["force"].reshape({nall_nodes, 3}).contiguous();
       // The results reach the fp64 outputs through ptexpt::copy_results. The
@@ -3120,7 +3168,12 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         targets.push_back(torch::from_blob(d_virial, {9}, opt_f64));
         results.push_back(output["virial"].reshape({9}));
       }
-      if (nloc > 0) {
+      if (use_padded_replay) {
+        if (eval_owned > 0) {
+          targets.push_back(replay_atom_energy_.slice(0, 0, eval_owned));
+          results.push_back(atom_energy);
+        }
+      } else if (nloc > 0) {
         targets.push_back(torch::from_blob(d_atom_energy, {nloc}, opt_f64));
         results.push_back(atom_energy);
       }
@@ -3130,26 +3183,6 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
             .copy_(output["atom_virial"].reshape({nall_nodes, 9}));
       }
     };
-    // A graph without halo nodes keeps its extents from step to step, so its
-    // evaluation is replayed; a domain's halo changes its extent at every
-    // neighbor rebuild, so a graph with halo nodes is evaluated eagerly, as
-    // is one whose halo exchange communicates between the kernels. A model
-    // with a long-range module reads the node positions, whose address is
-    // then part of the key, and is evaluated eagerly over several ranks,
-    // where it may communicate between its kernels. A replay reads the cell
-    // of its call, while the mesh size of the cell fixes the buffers and the
-    // launches of the evaluation, so the size joins the key.
-    // A single-rank graph keeps its extents from step to step; a multi-rank
-    // short-range graph changes (nloc, nall_nodes) on every neighbor rebuild,
-    // so frequent recapturing can outweigh replay savings in dynamic MD. Keep
-    // multi-rank replay opt-in via DP_CANONICAL_MULTI_RANK_REPLAY=1 for
-    // workloads with rare neighbor rebuilds.
-    static const bool multi_rank_replay = []() {
-      const char* env = std::getenv("DP_CANONICAL_MULTI_RANK_REPLAY");
-      return env != nullptr && std::atoi(env) != 0;
-    }();
-    bool replay = (nloc == nall_nodes || multi_rank_replay) &&
-                  halo == nullptr && !(long_range && world != nullptr);
     std::array<std::int64_t, 3> mesh = {};
     if (long_range) {
       if (!long_range_box.empty()) {
@@ -3178,7 +3211,9 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
         canonical_replay_ = std::make_unique<ptexpt::GraphReplay>();
       }
       ptexpt::GraphReplay::Key key = {
-          ptexpt::address_key(d_atom_energy),
+          ptexpt::address_key(use_padded_replay
+                                  ? replay_atom_energy_.data_ptr()
+                                  : static_cast<const void*>(d_atom_energy)),
           ptexpt::address_key(d_force),
           ptexpt::address_key(d_virial),
           ptexpt::address_key(d_atom_virial),
@@ -3189,15 +3224,24 @@ void DeepPotPTExpt::compute_canonical_graph_gpu_impl(
           ptexpt::address_key(source_row_data),
           ptexpt::address_key(source_order_data),
           ptexpt::address_key(long_range ? d_coord : nullptr),
-          nloc,
+          eval_owned,
           nall_nodes,
           edge_storage,
           index_width};
+      if (use_padded_replay) {
+        key.push_back(ptexpt::address_key(replay_n_local_dev_.data_ptr()));
+      }
       if (long_range) {
         key.push_back(ptexpt::address_key(cell.data_ptr()));
         key.insert(key.end(), mesh.begin(), mesh.end());
       }
       canonical_replay_->run(key, gpu_id, evaluate);
+    }
+    if (use_padded_replay && nloc > 0) {
+      const auto opt_f64 =
+          torch::TensorOptions().dtype(torch::kFloat64).device(device);
+      torch::from_blob(d_atom_energy, {nloc}, opt_f64)
+          .copy_(replay_atom_energy_.slice(0, 0, nloc));
     }
     if (long_range_periodic_) {
       long_range_cell_->record();

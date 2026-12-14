@@ -488,6 +488,12 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   }
   const int nloc_m = compact_graph.nloc_model;    // local nodes (energy)
   const int nnode_m = compact_graph.nnode_model;  // all nodes (force / virial)
+  const bool pad_model_nodes = canonical_graph && multi_rank && !long_range &&
+                               !canonical_halo && !source_csr && nnode_m > 0 &&
+                               nloc_m <= 65536 &&
+                               compact_graph.node_capacity >= nnode_m;
+  const int model_nall = pad_model_nodes ? compact_graph.node_capacity
+                                         : nnode_m;
 
   // Energy is per local node; force / virial span the model node set, which is
   // the local atoms (folded) or local + real ghost atoms (extended). The two
@@ -499,14 +505,16 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
   // unchanged evaluation be replayed.
   const int nall = atom->nlocal + atom->nghost;
   if ((int)d_atom_energy.extent(0) < nlocal) {
+    const int e_cap =
+        multi_rank ? ((nlocal + nlocal / 16 + 256 + 255) / 256) * 256 : nlocal;
     d_atom_energy =
-        Kokkos::View<double*, DeviceType>("deepmd/kk:atom_energy", nlocal);
+        Kokkos::View<double*, DeviceType>("deepmd/kk:atom_energy", e_cap);
   }
-  if ((int)d_out_force.extent(0) < 3 * nnode_m) {
-    d_out_force =
-        Kokkos::View<double*, DeviceType>("deepmd/kk:out_force", 3 * nnode_m);
-    d_atom_virial =
-        Kokkos::View<double*, DeviceType>("deepmd/kk:atom_virial", 9 * nnode_m);
+  if ((int)d_out_force.extent(0) < 3 * model_nall) {
+    d_out_force = Kokkos::View<double*, DeviceType>("deepmd/kk:out_force",
+                                                    3 * model_nall);
+    d_atom_virial = Kokkos::View<double*, DeviceType>("deepmd/kk:atom_virial",
+                                                      9 * model_nall);
   }
 
   // Runtime frame (fparam) and per-atom (aparam) parameters, built per step
@@ -641,7 +649,7 @@ void PairDeepMDKokkos<DeviceType>::compute(int eflag, int vflag) {
             compact_graph.d_destination_row_ptr.data(),
             source_csr ? compact_graph.d_source_row_ptr.data() : nullptr,
             source_csr ? compact_graph.d_source_order.data() : nullptr,
-            coord_ptr, world_ptr, model_halo, cell_ptr, nloc_m, nnode_m,
+            coord_ptr, world_ptr, model_halo, cell_ptr, nloc_m, model_nall,
             compact_graph.storage_count, model_stream);
       } else if (edge_vec_fp32) {
         model.compute_edges_gpu(d_atom_energy.data(), d_out_force.data(),

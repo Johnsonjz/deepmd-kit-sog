@@ -537,6 +537,13 @@ class DeepPotPTExpt : public DeepPotBackend {
   // which a changed mesh is evaluated eagerly before it is captured again.
   std::optional<std::array<std::int64_t, 3> > long_range_mesh_;
   std::int64_t long_range_mesh_calls_ = 0;
+  // Persistent buffers for zero-recapture multi-rank canonical CUDA graph
+  // replay: n_local is updated asynchronously on each step while the captured
+  // graph operates on a monotonically bucketed (owned_cap, nall_nodes) shape.
+  torch::Tensor replay_n_local_dev_;
+  torch::Tensor replay_n_local_host_;
+  torch::Tensor replay_atom_energy_;
+  std::int64_t replay_owned_cap_ = 0;
   // CUDA-graph replay of repeated device-resident canonical evaluations,
   // declared after the loader, the cell and the condition so that the graph
   // is released before the constants, the cell and the condition it reads.

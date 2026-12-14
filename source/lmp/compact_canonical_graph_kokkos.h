@@ -1424,6 +1424,7 @@ class CompactCanonicalGraphKokkos : protected Pointers {
       : Pointers(lmp),
         nloc_model(0),
         nnode_model(0),
+        node_capacity(0),
         has_null_types(false),
         storage_count(0),
         execution_space(ExecutionSpaceFromDevice<DeviceType>::space),
@@ -1610,6 +1611,20 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     const int node_count_int = nnode_model;
     const std::size_t node_count = static_cast<std::size_t>(node_count_int);
     const int nall = atom->nlocal + atom->nghost;
+    // On multi-rank short-range runs without source CSR, maintain a
+    // monotonically growing bucketed node_capacity so d_model_type,
+    // d_destination_row_ptr, and downstream output buffers keep fixed device
+    // addresses and extents across neighbor-list rebuilds for CUDA graph replay.
+    const bool pad_node_capacity =
+        extended_nodes && !source_csr && node_count_int > 0 &&
+        nloc_model <= 65536;
+    if (pad_node_capacity && node_count_int > node_capacity) {
+      const int slack = std::min(node_count_int / 32 + 256, 2048);
+      node_capacity = ((node_count_int + slack + 255) / 256) * 256;
+    }
+    const std::size_t alloc_nodes =
+        pad_node_capacity ? static_cast<std::size_t>(node_capacity)
+                          : node_count;
 
     // === Node types in the artifact's index layout ===
     // The single-pass fill writes them alongside the rows; every other
@@ -1617,9 +1632,11 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     atomKK->sync(execution_space, TYPE_MASK);
     auto type = atomKK->k_type.template view<DeviceType>();
     auto type_map = d_type_map;
-    if ((int)d_model_type.extent(0) < node_count_int) {
+    if (d_model_type.extent(0) < alloc_nodes) {
+      const std::size_t type_alloc =
+          std::max(alloc_nodes, static_cast<std::size_t>(nall));
       d_model_type = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:model_type", nall);
+          "compact_canonical:model_type", type_alloc);
     }
     auto model_type = d_model_type;
 
@@ -1627,9 +1644,9 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     auto x = atomKK->k_x.template view<DeviceType>();
     auto tag = atomKK->k_tag.template view<DeviceType>();
 
-    if (d_destination_row_ptr.extent(0) < node_count + 1) {
+    if (d_destination_row_ptr.extent(0) < alloc_nodes + 1) {
       d_destination_row_ptr = Kokkos::View<std::int64_t*, DeviceType>(
-          "compact_canonical:destination_row_ptr", node_count + 1);
+          "compact_canonical:destination_row_ptr", alloc_nodes + 1);
     }
     if (source_csr && d_source_row_ptr.extent(0) < node_count + 1) {
       d_source_counts = Kokkos::View<std::int64_t*, DeviceType>(
@@ -2020,6 +2037,17 @@ class CompactCanonicalGraphKokkos : protected Pointers {
     reserve_edges(edge_count);
     storage_count = static_cast<std::int64_t>(edge_capacity);
     if (!source_csr) {
+      if (pad_node_capacity && node_capacity > node_count_int) {
+        const int pad_n = node_capacity - node_count_int;
+        Kokkos::parallel_for(
+            "compact_canonical:pad_nodes",
+            Kokkos::RangePolicy<DeviceType>(0, pad_n),
+            KOKKOS_LAMBDA(const int k) {
+              const int m = node_count_int + k;
+              model_type(m) = -1;
+              destination_row_ptr(m + 1) = destination_row_ptr(node_count_int);
+            });
+      }
       return;
     }
 
@@ -2157,9 +2185,10 @@ class CompactCanonicalGraphKokkos : protected Pointers {
   }
 
   // === Node set, valid after refresh_nodes() ===
-  int nloc_model;   // real local model nodes; the energy is summed over these
-  int nnode_model;  // total model nodes (== nloc_model folded; + ghost
-                    // extended)
+  int nloc_model;     // real local model nodes; the energy is summed over these
+  int nnode_model;    // total model nodes (== nloc_model folded; + ghost
+                      // extended)
+  int node_capacity;  // bucketed padded node capacity for multi-rank replay
   bool has_null_types;  // some LAMMPS type maps to no model element
   // LAMMPS type (1-based) -> model type, resident on the device.
   Kokkos::View<int*, DeviceType> d_type_map;
